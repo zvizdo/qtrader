@@ -48,6 +48,7 @@ from qtrader.stateproviders.indicators import (
     BridgeBandsSymbolStateProvider,
     MACDSymbolStateProvider,
     TrendMaturitySymbolStateProvider,
+    RegimeFeaturesSymbolStateProvider,
 )
 
 # endregion
@@ -102,7 +103,6 @@ class QTraderAlgorithm(QCAlgorithm):
             exp_w_inc=float(params.get("exp_w_inc", 0.00005)),
             exp_alpha=float(params.get("exp_alpha", 0.8)),
             model_lr=float(params.get("model_lr", 1e-4)),
-            model_l2_reg=float(params.get("model_l2_reg", 0)),
             model_layers=[
                 (
                     int(model_fl_size / np.power(2, i))
@@ -114,12 +114,14 @@ class QTraderAlgorithm(QCAlgorithm):
             rl_gamma=float(params.get("rl_gamma", 0.9)),
             target_tau=float(params.get("target_tau", 0.001)),
             hold_cost_scale=float(params.get("hold_cost_scale", 0.085)),
+            hold_threshold_hours=float(params.get("hold_threshold_hours", 72.0)),
             exit_bonus_scale=float(params.get("exit_bonus_scale", 5.0)),
-            exit_loss_ratio=float(params.get("exit_loss_ratio", 0.7)),
-            duration_bonus_scale=float(params.get("duration_bonus_scale", 0.0)),
-            opp_cost_scale=float(params.get("opp_cost_scale", 0.0)),
+            edge_gain=float(params.get("edge_gain", 0.0)),
+            drift_window_bars=int(params.get("drift_window_bars", 0)),
             action_cooldown_bars=int(params.get("action_cooldown_bars", 0)),
+            commission_weight=float(params.get("commission_weight", 1.0)),
             bar_period_seconds=int(self.BAR_PERIOD.total_seconds()),
+            regime_features=str(params.get("regime_features", "false")).lower() in ("true", "1", "yes"),
         )
         if AgentCls is BoltzmannDQTPAgent:
             common_kwargs["boltz_uniform_floor"] = float(
@@ -204,6 +206,8 @@ class QTraderAlgorithm(QCAlgorithm):
         assert isinstance(self.menv, BaseMarketEnv)
 
         self.p_run_type = run_type
+        hp = run_params.get("hyperparams", {})
+        self.p_regime_features = str(hp.get("regime_features", "false")).lower() in ("true", "1", "yes")
 
         # region Agent (skip for WARMUP — no agent needed)
 
@@ -335,6 +339,19 @@ class QTraderAlgorithm(QCAlgorithm):
             allow_cache=True,
         )
 
+        # -- Regime Features (VR + sign-ACF, optional) --
+        self.task_ssp_regime = None
+        if self.p_regime_features:
+            self.task_ssp_regime = StateProviderTask(
+                self.menv,
+                self.pprovider,
+                RegimeFeaturesSymbolStateProvider,
+                params={"days_ago": 14, "state_key": "regime_features",
+                        "cache_truncate": 73},
+                name="RegimeFeatures",
+                allow_cache=True,
+            )
+
         self.task_state_agg = StateAggregatorTask(self.menv, self.pprovider)
 
         # endregion
@@ -413,21 +430,29 @@ class QTraderAlgorithm(QCAlgorithm):
             for sy in self.p_symbols
         ]
 
+        sym_states = [
+            rslt_task_ssp_position,
+            rslt_task_ssp_trade,
+            rslt_task_ssp_ohlcv,
+            rslt_task_ssp_bb_micro,
+            rslt_task_ssp_bb_daily,
+            rslt_task_ssp_bb_weekly,
+            rslt_task_ssp_macd_micro,
+            rslt_task_ssp_macd_daily,
+            rslt_task_ssp_macd_weekly,
+            rslt_task_ssp_trend_maturity,
+        ]
+        if self.task_ssp_regime is not None:
+            rslt_task_ssp_regime = [
+                self.task_ssp_regime.run(symbol=sy, cache_enabled=self.p_cache_enabled)
+                for sy in self.p_symbols
+            ]
+            sym_states.append(rslt_task_ssp_regime)
+
         state = self.task_state_agg.run(
             symbols=self.p_symbols,
             states_global=[rslt_task_sp_acc_info],
-            states_symbol=[
-                rslt_task_ssp_position,
-                rslt_task_ssp_trade,
-                rslt_task_ssp_ohlcv,
-                rslt_task_ssp_bb_micro,
-                rslt_task_ssp_bb_daily,
-                rslt_task_ssp_bb_weekly,
-                rslt_task_ssp_macd_micro,
-                rslt_task_ssp_macd_daily,
-                rslt_task_ssp_macd_weekly,
-                rslt_task_ssp_trend_maturity,
-            ],
+            states_symbol=sym_states,
         )
 
         # endregion
@@ -461,7 +486,6 @@ class QTraderAlgorithm(QCAlgorithm):
 
         if self.agent.ready_to_learn(state):
             self.agent.learn()
-            self.menv.log(f"\t{self.agent.learn_timer}")
 
         self.p_state_prev = state
 
@@ -538,6 +562,17 @@ class QTraderAlgorithm(QCAlgorithm):
                 "action_frac_long", agent.action_long_count / agent.action_total
             )
 
+        # -- Free-decision action distribution (only bars where FLAT was legal) --
+        if hasattr(agent, "action_total_free") and agent.action_total_free > 0:
+            self.set_summary_statistic(
+                "free_action_frac_flat",
+                agent.action_flat_count_free / agent.action_total_free,
+            )
+            self.set_summary_statistic(
+                "free_action_frac_long",
+                agent.action_long_count_free / agent.action_total_free,
+            )
+
         # -- Per-action Q split (FLAT vs LONG means) --
         if hasattr(agent, "q_action_tracker_n") and agent.q_action_tracker_n > 0:
             self.set_summary_statistic(
@@ -552,11 +587,28 @@ class QTraderAlgorithm(QCAlgorithm):
             n = agent.reward_component_n
             self.set_summary_statistic("mean_commission", agent.comm_tracker / n)
             self.set_summary_statistic("mean_hold_cost", agent.hold_cost_tracker / n)
-            self.set_summary_statistic("mean_exit_bonus", agent.exit_bonus_tracker / n)
             self.set_summary_statistic(
-                "mean_duration_bonus", agent.duration_bonus_tracker / n
+                "mean_phi_shaping", agent.phi_shaping_tracker / n
             )
-            self.set_summary_statistic("mean_opp_cost", agent.opp_cost_tracker / n)
+            self.set_summary_statistic(
+                "mean_edge_reward", agent.edge_reward_tracker / n
+            )
+
+        # -- Per-action Φ split (detects drawdown-asymmetry failure mode) --
+        if hasattr(agent, "phi_long_n") and agent.phi_long_n > 0:
+            self.set_summary_statistic(
+                "mean_phi_long", agent.phi_long_tracker / agent.phi_long_n
+            )
+        if hasattr(agent, "phi_flat_n") and agent.phi_flat_n > 0:
+            self.set_summary_statistic(
+                "mean_phi_flat", agent.phi_flat_tracker / agent.phi_flat_n
+            )
+
+        # -- TD clip rate (detects Q-divergence saturation) --
+        if hasattr(agent, "td_clip_total") and agent.td_clip_total > 0:
+            self.set_summary_statistic(
+                "td_clip_rate", agent.td_clip_count / agent.td_clip_total
+            )
 
         # -- Boltzmann exploration diagnostic --
         if hasattr(agent, "boltz_sample_count") and agent.boltz_sample_count > 0:

@@ -100,7 +100,12 @@ class TrainingLogger:
             )
 
             # -- Action distribution --
-            for key in ("action_frac_flat", "action_frac_long"):
+            for key in (
+                "action_frac_flat",
+                "action_frac_long",
+                "free_action_frac_flat",
+                "free_action_frac_long",
+            ):
                 if key in s:
                     tf.summary.scalar(f"train/{key}", float(s[key]))
 
@@ -113,12 +118,17 @@ class TrainingLogger:
             for key in (
                 "mean_commission",
                 "mean_hold_cost",
-                "mean_exit_bonus",
-                "mean_duration_bonus",
-                "mean_opp_cost",
+                "mean_phi_shaping",
+                "mean_edge_reward",
+                "mean_phi_long",
+                "mean_phi_flat",
             ):
                 if key in s:
                     tf.summary.scalar(f"train/{key}", float(s[key]))
+
+            # -- TD clip saturation (Q-divergence early warning) --
+            if "td_clip_rate" in s:
+                tf.summary.scalar("train/td_clip_rate", float(s["td_clip_rate"]))
 
             # -- Boltzmann exploration diagnostic --
             if "boltzmann_argmax_rate" in s:
@@ -132,31 +142,32 @@ class TrainingLogger:
     # ------------------------------------------------------------------
     # EVAL metrics (logged every n_test iterations)
     # ------------------------------------------------------------------
-    def log_eval_step(self, step: int, stats: dict) -> None:
-        """Log metrics from a completed EVAL backtest."""
+    def log_eval_step(self, step: int, stats: dict, window_name: str = "chop") -> None:
+        """Log metrics from a completed EVAL backtest under ``eval_{window_name}/`` prefix."""
         perf = stats.get("totalPerformance", {})
 
         pnl = (
             _safe_float(perf, "portfolioStatistics", "endEquity")
             - _safe_float(perf, "portfolioStatistics", "startEquity")
         )
+        prefix = f"eval_{window_name}"
 
         with self._writer.as_default(step=step):
-            tf.summary.scalar("eval/profit", pnl)
+            tf.summary.scalar(f"{prefix}/profit", pnl)
             tf.summary.scalar(
-                "eval/sharpe_ratio",
+                f"{prefix}/sharpe_ratio",
                 _safe_float(perf, "portfolioStatistics", "sharpeRatio"),
             )
             tf.summary.scalar(
-                "eval/num_trades",
+                f"{prefix}/num_trades",
                 _safe_float(perf, "tradeStatistics", "totalNumberOfTrades"),
             )
             tf.summary.scalar(
-                "eval/drawdown",
+                f"{prefix}/drawdown",
                 _safe_float(perf, "portfolioStatistics", "drawdown"),
             )
             tf.summary.scalar(
-                "eval/win_rate",
+                f"{prefix}/win_rate",
                 _safe_float(perf, "tradeStatistics", "winRate"),
             )
 

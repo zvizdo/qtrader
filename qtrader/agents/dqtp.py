@@ -1,12 +1,11 @@
-import time as tm
 import numpy as np
+from collections import deque
 from datetime import datetime
 import pickle
 import math
 from qtrader.agents.base import BaseAgent
 from qtrader.rlflow.persistence import BasePersistenceProvider
-from typing import Dict, Optional
-import pandas as pd
+from typing import Dict
 import tensorflow as tf
 from qtrader.agents.expreplay.buffer import PrioritizedReplayBuffer
 
@@ -40,17 +39,18 @@ class DQTPAgent(BaseAgent):
         exp_w_inc=0.0005,
         exp_alpha=0.8,  # retraining and exp replay
         model_lr=0.0001,
-        model_l2_reg=0.0,
-        model_layers=[32],
+        model_layers=(32,),
         model_act_func="elu",  # model related
         rl_gamma=0.9,
         hold_cost_scale=0.085,
+        hold_threshold_hours=72.0,
         exit_bonus_scale=5.0,
-        exit_loss_ratio=1.0,
+        edge_gain=0.0,
+        drift_window_bars=0,
         action_cooldown_bars=0,
-        duration_bonus_scale=0.0,
-        opp_cost_scale=0.0,
+        commission_weight=1.0,
         bar_period_seconds=3600,
+        regime_features=False,
         no_learn=False,
         no_full_state=True,
     ):
@@ -79,18 +79,23 @@ class DQTPAgent(BaseAgent):
         self.exp_alpha = exp_alpha
 
         self.model_lr = model_lr
-        self.model_l2_reg = model_l2_reg
         self.model_layers = model_layers
         self.model_act_func = model_act_func
 
         self.rl_gamma = rl_gamma
         self.hold_cost_scale = hold_cost_scale
+        self.hold_threshold_hours = float(hold_threshold_hours)
         self.exit_bonus_scale = exit_bonus_scale
-        self.exit_loss_ratio = exit_loss_ratio
+        self.edge_gain = edge_gain
+        self.drift_window_bars = int(drift_window_bars)
         self.action_cooldown_bars = action_cooldown_bars
-        self.duration_bonus_scale = duration_bonus_scale
-        self.opp_cost_scale = opp_cost_scale
+        self.commission_weight = commission_weight
         self.bar_period_seconds = bar_period_seconds
+        self.regime_features = regime_features
+
+        self._drift_window = (
+            deque(maxlen=self.drift_window_bars) if self.drift_window_bars > 0 else None
+        )
 
         self.model_name = "QAgent-Model-{}.keras"
         self.model_online = None
@@ -115,7 +120,6 @@ class DQTPAgent(BaseAgent):
         self.no_learn = no_learn
         self.no_full_state = no_full_state
 
-        self.learn_timer = dict()
         self.td_tracker, self.td_rb_max_priority, self.td_tracker_n = 0, 0, 0
         self.loss_tracker, self.loss_tracker_n = 0.0, 0
         self.q_value_tracker, self.q_value_diff_tracker, self.q_value_tracker_n = 0.0, 0, 0
@@ -125,6 +129,11 @@ class DQTPAgent(BaseAgent):
         self.action_flat_count = 0
         self.action_long_count = 0
         self.action_total = 0
+        # Free-decision counters: only increment when FLAT was legal (pa[0] > 0),
+        # so cooldown-masked forced-LONG bars don't pollute the balance signal.
+        self.action_flat_count_free = 0
+        self.action_long_count_free = 0
+        self.action_total_free = 0
 
         # -- Per-action Q-values (per learn() batch) --
         self.q_flat_tracker = 0.0
@@ -134,10 +143,19 @@ class DQTPAgent(BaseAgent):
         # -- Reward components (per replay-sample via _reward_active) --
         self.comm_tracker = 0.0
         self.hold_cost_tracker = 0.0
-        self.exit_bonus_tracker = 0.0
-        self.duration_bonus_tracker = 0.0
-        self.opp_cost_tracker = 0.0
+        self.phi_shaping_tracker = 0.0
+        self.edge_reward_tracker = 0.0
         self.reward_component_n = 0
+
+        # -- Per-action Φ split: drawdown-asymmetry detector (see Batch 6 §5) --
+        self.phi_long_tracker = 0.0
+        self.phi_long_n = 0
+        self.phi_flat_tracker = 0.0
+        self.phi_flat_n = 0
+
+        # -- TD-clip saturation (learn()) --
+        self.td_clip_count = 0
+        self.td_clip_total = 0
 
         # -- Boltzmann exploration diagnostics (only populated by bdqtp) --
         self.boltz_argmax_count = 0
@@ -192,8 +210,8 @@ class DQTPAgent(BaseAgent):
             if pos:
                 trade = state["state_symbol"][symbol]["trade"]
                 if trade:
-                    cdt = datetime.fromisoformat(state["state_global"]["account"]["current_datetime"])
-                    entry_dt = datetime.fromisoformat(trade[0]["datetime"])
+                    cdt = to_dt(state["state_global"]["account"]["current_datetime"])
+                    entry_dt = to_dt(trade[0]["datetime"])
                     bars_held = (cdt - entry_dt).total_seconds() / self.bar_period_seconds
                     if bars_held < self.action_cooldown_bars:
                         pa[0] = 0.0 # Disable FLAT
@@ -259,20 +277,33 @@ class DQTPAgent(BaseAgent):
                     "action_index": ai,
                 }
 
-        # shape actions
         for sy in symbols:
             actions[sy] = self._shape_action(actions[sy], sy, state)
-
-        # -- Action-fraction tracking (post-shaping, private action space) --
-        for sy in symbols:
-            ap = actions[sy].get("action_private")
-            if ap == self.ACTION_FLAT:
-                self.action_flat_count += 1
-            elif ap == self.ACTION_LONG:
-                self.action_long_count += 1
-            self.action_total += 1
+            self._track_action(actions[sy])
 
         return actions
+
+    def _track_action(self, a: dict) -> None:
+        """Increment the six action-distribution counters from a shaped action dict.
+
+        `free_*` counters only increment when FLAT was legally available
+        (i.e., not masked by the cooldown), so they reflect the voluntary
+        policy balance without cooldown pollution.
+        """
+        ap = a.get("action_private")
+        pa = a.get("actions_possible")
+        flat_legal = pa is not None and pa[0] > 0
+        if ap == self.ACTION_FLAT:
+            self.action_flat_count += 1
+            if flat_legal:
+                self.action_flat_count_free += 1
+        elif ap == self.ACTION_LONG:
+            self.action_long_count += 1
+            if flat_legal:
+                self.action_long_count_free += 1
+        self.action_total += 1
+        if flat_legal:
+            self.action_total_free += 1
 
     def feedback(self, state: dict, action: dict, reward: dict, state_future: dict) -> None:
         # find valid state for symbols
@@ -287,24 +318,38 @@ class DQTPAgent(BaseAgent):
 
         state["state_global"]["symbols"] = symbols_valid
 
-        # enrich reward with fields needed by the reward formula
+        cdt = to_dt(state["state_global"]["account"]["current_datetime"])
+        account_value = state["state_global"]["account"]["value"]
+        position_notional = account_value * self.invest_pct
+
+        # enrich reward with raw inputs needed by _reward_active
         for sy in state["state_global"]["symbols"]:
             reward[sy]["action_private"] = action[sy]["action_private"]
 
-            # P(t-1): was there a position before this step?
             pos_prev = state["state_symbol"][sy]["position"]
-            reward[sy]["position_prev_indicator"] = 1.0 if pos_prev else 0.0
+            pos_next = state_future["state_symbol"][sy]["position"]
+            p_t_prev = 1.0 if pos_prev else 0.0
 
             # Market log-return: ln(close_future / close_current)
             price_current = state["state_symbol"][sy]["ohlcv"]["close"][-1]
             price_future = state_future["state_symbol"][sy]["ohlcv"]["close"][-1]
-            reward[sy]["market_log_return"] = np.log(price_future / price_current)
+            mlr = float(np.log(price_future / price_current))
+            reward[sy]["market_log_return"] = mlr
 
-            # Commission as fraction of position notional
+            # Rolling per-window drift (R4 fix): when drift_window_bars > 0,
+            # subtract the trailing mean log-return instead of the global
+            # empirical constant. Once the deque is warm (>= 24 samples),
+            # use the rolling mean; otherwise fall back to _DRIFT_CORRECTION.
+            if self._drift_window is not None:
+                self._drift_window.append(mlr)
+                if len(self._drift_window) >= 24:
+                    reward[sy]["market_drift"] = float(np.mean(self._drift_window))
+                else:
+                    reward[sy]["market_drift"] = self._DRIFT_CORRECTION
+
+            # Commission as fraction of position notional, recorded only on
+            # bars where the position-indicator flips.
             p_t = 1.0 if action[sy]["action_private"] == self.ACTION_LONG else 0.0
-            p_t_prev = reward[sy]["position_prev_indicator"]
-            account_value = state["state_global"]["account"]["value"]
-            position_notional = account_value * self.invest_pct
             comm_frac = 0.0
             if abs(p_t - p_t_prev) > 0.5:
                 trade_future = state_future["state_symbol"][sy]["trade"]
@@ -314,24 +359,16 @@ class DQTPAgent(BaseAgent):
             reward[sy]["comm_frac"] = comm_frac
 
             # Hold duration in hours (for duration-based holding cost)
-            cdt = datetime.fromisoformat(
-                state["state_global"]["account"]["current_datetime"]
-            )
             trade_history = state["state_symbol"][sy]["trade"]
-            if pos_prev and trade_history:
-                trade_start_dt = datetime.fromisoformat(trade_history[0]["datetime"])
-                reward[sy]["hold_hours"] = (
-                    abs((cdt - trade_start_dt).total_seconds()) / 3600.0
-                )
-            else:
-                reward[sy]["hold_hours"] = 0.0
+            reward[sy]["hold_hours"] = self._compute_hold_hours(
+                pos_prev, trade_history, cdt
+            )
 
-            # Trade PnL % on exit (for trade-completion bonus)
-            if p_t_prev > 0.5 and p_t < 0.5 and pos_prev:
-                cost_basis = pos_prev["value"] - pos_prev["profit"]
-                reward[sy]["trade_pnl_pct"] = pos_prev["profit"] / (
-                    cost_basis + 1e-8
-                )
+            # Raw inputs for potential-based shaping — the γ·Φ(s') − Φ(s)
+            # combination is computed in _reward_active so all reward math
+            # lives in one place.
+            reward[sy]["upnl_pct_prev"] = self._compute_upnl_pct(pos_prev)
+            reward[sy]["upnl_pct_next"] = self._compute_upnl_pct(pos_next)
 
         # update state
         state["reward"] = reward
@@ -397,6 +434,9 @@ class DQTPAgent(BaseAgent):
         "tm_dir_bias", "tm_efficiency",
     ]
 
+    _REGIME_KEY = "regime_features"
+    _REGIME_FEATURES = ["vr_12", "vr_48", "sacf_24", "sacf_72"]
+
     def _generate_example(self, symbol: str, state: dict) -> list:
         ex = []
 
@@ -433,13 +473,8 @@ class DQTPAgent(BaseAgent):
             )
 
         # Hold duration normalized (0=flat, 1.0=hold cost threshold, max 5.0)
-        if pos and trade:
-            trade_start_dt = to_dt(trade[0]["datetime"])
-            hold_hours = abs((cdt - trade_start_dt).total_seconds()) / 3600.0
-            ex.append(min(hold_hours, 360.0) / 72.0)
-        else:
-            hold_hours = 0.0
-            ex.append(0.0)
+        hold_hours = self._compute_hold_hours(pos, trade, cdt)
+        ex.append(min(hold_hours, 360.0) / 72.0 if (pos and trade) else 0.0)
 
         # PnL trajectory at [1, 4, 12] bar lookbacks (relative to entry price)
         if pos and trade:
@@ -501,85 +536,110 @@ class DQTPAgent(BaseAgent):
         for feat in self._TM_FEATURES:
             ex.append(tm[feat][-1])
 
+        # ── REGIME FEATURES (4 features, current bar only, optional) ──
+        if self.regime_features:
+            rf = sym_state[self._REGIME_KEY]
+            for feat in self._REGIME_FEATURES:
+                ex.append(rf[feat][-1])
+
         return ex
 
     _REWARD_SCALE = 75.0  # targets ~93% of rewards in [-1, 1] for BTC 1H
     _R_BAR = 0.59  # sigma_1h × REWARD_SCALE — the per-bar noise floor
     _HOLD_THRESHOLD_HOURS = 72.0  # 3 days free hold, then cost ramps
     _HOLD_COST_POWER = 1.5  # power-law ramp after threshold
-    _TRADE_PNL_REF = 0.01  # median |trade_pnl_pct| for tanh normalization (1H BTC scale)
-    _DURATION_PEAK_DAYS = 3.0  # reverse-U peak for duration bonus
-    _DURATION_HALF_WIDTH = 2.0  # half-width: bonus spans peak ± this (1d to 5d)
+    _TRADE_PNL_REF = 0.01  # median |upnl_pct| for tanh normalization (1H BTC scale)
+    _DRIFT_CORRECTION = 5.94e-5  # empirical hourly mean log-ret on BTCUSD 2016-2023 (cross-verified across hour/daily/minute Coinbase data)
+
+    def _compute_hold_hours(self, pos, trade, cdt: datetime) -> float:
+        """Hours since the current trade's opening order; 0 when flat."""
+        if pos and trade:
+            trade_start_dt = to_dt(trade[0]["datetime"])
+            return abs((cdt - trade_start_dt).total_seconds()) / 3600.0
+        return 0.0
+
+    def _compute_upnl_pct(self, pos) -> float:
+        """Unrealized PnL as a fraction of cost basis; 0 when flat."""
+        if not pos:
+            return 0.0
+        cost_basis = pos["value"] - pos["profit"]
+        if abs(cost_basis) < 1e-8:
+            return 0.0
+        return pos["profit"] / cost_basis
+
+    def _compute_phi(self, upnl_pct: float) -> float:
+        """Potential Φ(s) for Ng/Harada/Russell (1999) shaping.
+
+        Φ(s) = exit_bonus_scale · R_BAR · tanh(upnl_pct / TRADE_PNL_REF),
+        bounded by |Φ| ≤ exit_bonus_scale · R_BAR. A flat position is
+        passed as upnl_pct=0.0 and collapses to Φ=0 via tanh(0)=0.
+        """
+        return self.exit_bonus_scale * self._R_BAR * math.tanh(upnl_pct / self._TRADE_PNL_REF)
 
     def _generate_reward(self, rewards):
-        """Active trader reward: clipped market return + hold duration cost + exit bonus."""
+        """Active trader reward: symmetric baseline + hold cost + potential-based shaping."""
         return np.array([self._reward_active(re) for re in rewards])
 
     def _reward_active(self, re):
-        """Sigma-anchored reward with tanh-compressed exit bonus.
+        """Symmetric baseline reward with potential-based shaping + asymmetric edge.
 
-        All shaping components (hold_cost, exit_bonus, duration_bonus) are in
-        R_bar units (sigma × REWARD_SCALE ≈ 0.59) and disable when scale=0.
-
-        LONG: clipped market return − hold cost (ramps after 72h)
-        FLAT: 0 (no penalty)
-        Exit bar: tanh-compressed PnL bonus + duration bonus (reverse-U, peak 3d)
+        LONG: +0.5·market_return − hold_cost − trade_cost/2 + F_t + edge_gain·max(market_return, 0)
+        FLAT: −0.5·market_return − trade_cost/2 + F_t
+        where F_t = γ·Φ(s') − Φ(s), Φ(s) = exit_bonus_scale·R_BAR·tanh(upnl_pct/ref),
+        and the edge term breaks Ng-1999 policy invariance on purpose: it gives
+        LONG a strictly positive expectation on up-bars (and zero on down-bars),
+        which is the asymmetric signal the policy-invariant Φ alone cannot provide.
         """
         p_t = 1.0 if re["action_private"] == self.ACTION_LONG else 0.0
-        market_return = np.clip(
-            re.get("market_log_return", 0.0) * self._REWARD_SCALE, -1.0, 1.0
-        )
-        trade_cost = re.get("comm_frac", 0.0) * self._REWARD_SCALE
 
-        # Hold cost: free until threshold, then power-law ramp in R_bar units
+        # Rolling per-window drift if enabled, else use global empirical constant.
+        drift = re.get("market_drift", self._DRIFT_CORRECTION)
+        market_return = np.clip(
+            (re.get("market_log_return", 0.0) - drift) * self._REWARD_SCALE,
+            -1.0,
+            1.0,
+        )
+
+        trade_cost = re.get("comm_frac", 0.0) * self._REWARD_SCALE * 0.5 * self.commission_weight
+
+        # Hold cost. At threshold=0 the formula collapses to a per-sample
+        # scale·R̄·(hours/24)^1.5 that bites from bar 1 of a hold.
         hold_hours = re.get("hold_hours", 0.0)
         hold_cost = 0.0
-        if self.hold_cost_scale > 0 and hold_hours > self._HOLD_THRESHOLD_HOURS:
-            excess_days = (hold_hours - self._HOLD_THRESHOLD_HOURS) / 24.0
+        if self.hold_cost_scale > 0 and hold_hours > self.hold_threshold_hours:
+            excess_days = (hold_hours - self.hold_threshold_hours) / 24.0
             hold_cost = self.hold_cost_scale * self._R_BAR * excess_days ** self._HOLD_COST_POWER
 
-        # Exit bonus + duration bonus: both fire once on trade exit
-        exit_bonus = 0.0
-        duration_bonus = 0.0
-        trade_pnl_pct = re.get("trade_pnl_pct", None)
-        if trade_pnl_pct is not None:
-            # PnL-based exit bonus (tanh compression, peak = exit_bonus_scale × R_bar)
-            if self.exit_bonus_scale > 0:
-                x = trade_pnl_pct / self._TRADE_PNL_REF
-                if trade_pnl_pct >= 0:
-                    exit_bonus = self.exit_bonus_scale * self._R_BAR * math.tanh(x)
-                else:
-                    exit_bonus = self.exit_bonus_scale * self.exit_loss_ratio * self._R_BAR * math.tanh(x)
+        phi_curr = self._compute_phi(re.get("upnl_pct_prev", 0.0))
+        phi_next = self._compute_phi(re.get("upnl_pct_next", 0.0))
+        phi_shaping = self.rl_gamma * phi_next - phi_curr
 
-            # Duration bonus: one-time at exit, reverse-U peaking at 3d
-            if self.duration_bonus_scale > 0:
-                hold_days = hold_hours / 24.0
-                w = self._DURATION_HALF_WIDTH
-                peak = self._DURATION_PEAK_DAYS
-                if abs(hold_days - peak) < w:
-                    duration_bonus = self.duration_bonus_scale * self._R_BAR * (
-                        1.0 - ((hold_days - peak) / w) ** 2
-                    )
+        R_market = (p_t - 0.5) * market_return
 
-        # Opportunity cost: penalize flat by missed upside
-        opp_cost = 0.0
-        if self.opp_cost_scale > 0 and p_t < 0.5:
-            opp_cost = self.opp_cost_scale * max(0.0, market_return)
+        # Asymmetric edge reward: credits LONG only on up-bars. Its expectation
+        # over a symmetric market_return is edge_gain · σ/√(2π), giving LONG
+        # a positive action-conditional signal that breaks the Q-indifference
+        # observed under pure potential-based shaping.
+        edge_reward = self.edge_gain * p_t * max(float(market_return), 0.0)
 
-        R_long = market_return - hold_cost
-
-        # -- Reward component tracking (per replay-sample means via learn()) --
         self.comm_tracker += float(trade_cost)
         self.hold_cost_tracker += float(p_t * hold_cost)
-        self.exit_bonus_tracker += float(exit_bonus)
-        self.duration_bonus_tracker += float(duration_bonus)
-        self.opp_cost_tracker += float(opp_cost)
+        self.phi_shaping_tracker += float(phi_shaping)
+        self.edge_reward_tracker += float(edge_reward)
         self.reward_component_n += 1
 
-        return p_t * R_long - trade_cost + exit_bonus + duration_bonus - opp_cost
+        # Per-action Φ: detects drawdown-asymmetry (LONG eats ΔΦ<0 on down-bars
+        # while FLAT sees Φ=0). Tracks phi_shaping separately for each action.
+        if p_t > 0.5:
+            self.phi_long_tracker += float(phi_shaping)
+            self.phi_long_n += 1
+        else:
+            self.phi_flat_tracker += float(phi_shaping)
+            self.phi_flat_n += 1
 
-    def _generate_examples_from_state(self, sf) -> Optional[tuple]:
-        state = self.pprovider.load_dict(name=sf) if not isinstance(sf, dict) else sf
+        return R_market - p_t * hold_cost - trade_cost + phi_shaping + edge_reward
+
+    def _generate_examples_from_state(self, state: dict) -> list:
         state_future = state["state_future"]
 
         state_computed = []
@@ -595,9 +655,6 @@ class DQTPAgent(BaseAgent):
         return state_computed
 
     def learn(self) -> None:
-        st_total = tm.time()
-        st = tm.time()
-
         states, weights, indexes = self.rb.sample(
             self.exp_mini_batch_size, beta=self.exp_weighting
         )
@@ -609,7 +666,6 @@ class DQTPAgent(BaseAgent):
         examples_all[r:] = [s[2] for s in states]
         reward = self._generate_reward([s[3] for s in states])
 
-        # Track mean shaped reward
         self.reward_tracker += reward.mean()
         self.reward_tracker_n += 1
 
@@ -620,18 +676,12 @@ class DQTPAgent(BaseAgent):
             )
             self.copy_weights_to_target()
 
-        self.learn_timer["sampling_dataset_gen"] = round(tm.time() - st, 3)
-        st = tm.time()
-
         model_online = self.model_online
         model_target = self.model_target
 
         q_values_all = model_online.predict(examples_all, verbose=0, batch_size=1024)
         q_values = q_values_all[:r]
         q_values_future = q_values_all[r:]
-
-        self.learn_timer["model_prediction_dur"] = round(tm.time() - st, 3)
-        st = tm.time()
 
         X = examples_all[:r]
         pa = np.array([s[5]["actions_possible"] for s in states], dtype=np.int64)
@@ -663,23 +713,18 @@ class DQTPAgent(BaseAgent):
             examples_all[r:], verbose=0, batch_size=1024
         )
         q_t_t = q_values_future_t[rws, q_f_action_index]
-        q_a_t = reward + self.rl_gamma * q_t_t
-        # q_a_t = np.clip(q_a_t, -15.0, 15.0)
-        q_clip = 1.5 / (1.0 - self.rl_gamma)
-        q_a_t = np.clip(q_a_t, -q_clip, q_clip)
+        q_a_t_raw = reward + self.rl_gamma * q_t_t
+        # Tight clip to prevent runaway Q-divergence. Realistic Q ≈ ±0.3;
+        # 10.0 is permissive but catches divergence early.
+        q_a_t = np.clip(q_a_t_raw, -10.0, 10.0)
+        self.td_clip_count += int((q_a_t_raw != q_a_t).sum())
+        self.td_clip_total += int(q_a_t_raw.size)
 
-        tds = np.clip(np.abs(q_a_t - q_a), 0.0, 5.0) + 1e-6 # np.abs(q_a_t - q_a) + 1e-6
+        tds = np.clip(np.abs(q_a_t - q_a), 0.0, 5.0) + 1e-6
         q[a_index] = q_a_t
         y = q
 
-        self.learn_timer["reward_calc"] = round(tm.time() - st, 3)
-        st = tm.time()
-
-        # update priorities
         self.rb.update_priorities(indexes, tds)
-
-        self.learn_timer["update_sample_priorities"] = round(tm.time() - st, 3)
-        st = tm.time()
 
         try:
             history = model_online.fit(
@@ -704,9 +749,6 @@ class DQTPAgent(BaseAgent):
         self.td_rb_max_priority += self.rb.max_priority
         self.td_tracker_n += 1
 
-        self.learn_timer["model_fit"] = round(tm.time() - st, 3)
-        self.learn_timer["total"] = round(tm.time() - st_total, 3)
-
     def _create_model(self, input_size: int, output_size: int):
         ki = tf.keras.initializers.GlorotUniform(seed=42)
 
@@ -714,17 +756,12 @@ class DQTPAgent(BaseAgent):
             tf.keras.Input(shape=(input_size,)),
             tf.keras.layers.LayerNormalization()
         ]
-        for n, l in enumerate(self.model_layers):
+        for l in self.model_layers:
             layers.append(
                 tf.keras.layers.Dense(
-                    l,  # input_shape=(input_size,) if n == 0 else None,
-                    activation=self.model_act_func,  # "sigmoid",  # "relu",
+                    l,
+                    activation=self.model_act_func,
                     kernel_initializer=ki,
-                    # kernel_regularizer=(
-                    #     tf.keras.regularizers.l2(self.model_l2_reg)
-                    #     if self.model_l2_reg > 0
-                    #     else None
-                    # ),
                 )
             )
 
@@ -791,17 +828,3 @@ class DQTPAgent(BaseAgent):
             )
         ]
         self.model_target.set_weights(updated)
-
-    def _model_callbacks(self, model_type):
-        cb_model_checkpoint = tf.keras.callbacks.ModelCheckpoint(
-            self.pprovider.root_join(self.model_name.format(model_type)),
-            monitor="val_loss",
-            verbose=1,
-            save_best_only=True,
-            mode="min",
-        )
-
-        return [
-            cb_model_checkpoint,
-            # tf.keras.callbacks.TensorBoard(self.pprovider.root_join(f'QAgent-Tensorboard/{model_type}'))
-        ]

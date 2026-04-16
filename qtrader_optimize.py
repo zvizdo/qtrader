@@ -3,41 +3,72 @@ import json
 import optuna
 from qtrader_trainer import trainer_run
 
-TRADE_FLOOR = 30
-TRADE_PENALTY = 0.1
+TRADE_FLOOR = 15
 
 # Recency weights for intermediate eval averaging (most recent first)
 _EVAL_WEIGHTS = [0.45, 0.25, 0.15, 0.1, 0.05]
 
+# Blended objective (unchanged since Batch 6): chop-weighted squared gate
+# with a <5-trade chop floor. See TRIAL_LOG.md "Running HPO configuration".
+_CHOP_WEIGHT = 0.7
+_BULL_WEIGHT = 0.3
+_CHOP_MIN_TRADES = 5
+_CHOP_ABSTENTION_PENALTY = -0.5
 
-def _penalized_sharpe(sharpe, num_trades):
-    """Penalized Sharpe: pure Sharpe above TRADE_FLOOR, linear penalty below."""
-    penalty = max(0, TRADE_FLOOR - num_trades) * TRADE_PENALTY
-    return sharpe - penalty
+
+def _squared_gate(sharpe, num_trades):
+    """Sharpe × squared gate. Squaring kills the lottery contamination from
+    <5-trade windows while keeping full credit at ≥ TRADE_FLOOR trades."""
+    gate = min(1.0, num_trades / TRADE_FLOOR)
+    return sharpe * gate * gate
+
+
+def _blended_score(chop_sharpe, chop_trades, bull_sharpe, bull_trades):
+    """Batch 6 HPO objective: chop-weighted squared-gate blend with chop
+    abstention floor.
+
+    - 0.7 weight on chop because abstention in noise is the harder problem
+    - 0.3 weight on bull rewards correct directional conviction
+    - Squared gate crushes 1-2 trade lottery winners
+    - Chop floor (<5 trades caps score at -0.5) closes the "no-trade win"
+      loophole where 0-trade chop yields gate²=0 > sharpe=-1
+    """
+    chop_gated = _squared_gate(chop_sharpe, chop_trades)
+    if chop_trades < _CHOP_MIN_TRADES:
+        chop_gated = min(chop_gated, _CHOP_ABSTENTION_PENALTY)
+    bull_gated = _squared_gate(bull_sharpe, bull_trades)
+    return _CHOP_WEIGHT * chop_gated + _BULL_WEIGHT * bull_gated
 
 
 def _extract_eval_score(stats):
-    """Extract penalized Sharpe from a single LEAN eval stats dict."""
+    """Squared-gate Sharpe from a single LEAN eval stats dict (intermediate
+    report only — NopPruner means this is diagnostic, not pruning input)."""
     port = stats.get("totalPerformance", {}).get("portfolioStatistics", {})
     trade_st = stats.get("totalPerformance", {}).get("tradeStatistics", {})
     sh = float(port.get("sharpeRatio", 0))
     nt = int(trade_st.get("totalNumberOfTrades", 0))
-    return _penalized_sharpe(sh, nt)
+    return _squared_gate(sh, nt)
+
+
+def _weighted_recent_score(eval_stats):
+    """Weighted average of up to 5 most-recent squared-gated Sharpe scores,
+    weighting most-recent highest (0.45, 0.25, 0.15, 0.1, 0.05)."""
+    recent = eval_stats[-5:]
+    scores = [_extract_eval_score(s) for s in recent]
+    w = _EVAL_WEIGHTS[:len(scores)]
+    w_sum = sum(w)
+    if w_sum == 0:
+        return 0.0
+    # scores are oldest-first, weights are most-recent-first — reverse to pair.
+    return sum(s * wi / w_sum for s, wi in zip(reversed(scores), w))
 
 
 def objective(trial, iters=150):
     def _report_evals(eval_stats, step):
-        recent = eval_stats[-5:]
-        scores = [_extract_eval_score(s) for s in recent]
-
-        w = _EVAL_WEIGHTS[:len(scores)]
-        w_sum = sum(w)
-        # scores are oldest-first, weights are most-recent-first
-        weighted = sum(s * wi / w_sum for s, wi in zip(reversed(scores), w))
-
-        trial.report(weighted, step)
-        if trial.should_prune():
-            raise optuna.TrialPruned()
+        # Pruner is disabled (NopPruner in nb_study_monitor.ipynb). This
+        # reporter keeps intermediate scores visible in the Optuna dashboard
+        # for diagnostic purposes only — never calls trial.should_prune().
+        trial.report(_weighted_recent_score(eval_stats), step)
 
     name = f"{trial.study.study_name}-Tr{str(trial.number).zfill(4)}"
 
@@ -46,10 +77,10 @@ def objective(trial, iters=150):
         iters=iters,
         params={
             # ================================================================
-            # LOCKED — Model architecture
+            # LOCKED — Model architecture (width swept in Batch 8)
             # ================================================================
             "model_n_layers": 2,
-            "model_fl_size": 256,
+            "model_fl_size": trial.suggest_categorical("model_fl_size", [256, 384]),
             "model_shape": "flat",
 
             # ================================================================
@@ -60,9 +91,6 @@ def objective(trial, iters=150):
             # ================================================================
             # LOCKED — Discount factor
             # ================================================================
-            # gamma=0.986 → effective horizon = 1/(1-γ) ≈ 71 bars ≈ 3 days.
-            # Matches target trade duration (1-5 days). Exit bonuses at day 3
-            # are discounted by γ^72 ≈ 0.36 — still a strong signal.
             "rl_gamma": 0.986,
 
             # ================================================================
@@ -73,38 +101,22 @@ def objective(trial, iters=150):
             # ================================================================
             # LOCKED — Update frequency & warmup
             # ================================================================
-            "n_step_update": 64, # trial.suggest_categorical("n_step_update", [32, 48, 64]),
+            "n_step_update": 64,
             "n_steps_warmup": 5_000,
 
             # ================================================================
-            # TUNED — Exploration schedule
+            # LOCKED — Agent class & exploration schedule
             # ================================================================
-            # agent_class: control arm vs Boltzmann. Routes in main.py._create_agent.
-            "agent_class": trial.suggest_categorical(
-                "agent_class", ["boltzmann", "epsilon_greedy"]
-            ),
-            "expl_max": 3.0, # for BoltzmannDQTPAgent, 1.0 for DQTPAgent
-            # expl_min acts as τ floor for Boltzmann; ε floor for ε-greedy.
-            # Previous sweep used 0.1 → full determinism by mid-training.
-            # Raised floors prevent exploration collapse.
-            "expl_min": trial.suggest_categorical("expl_min", [0.2, 0.3, 0.5]),
-            "expl_decay": trial.suggest_categorical("expl_decay", [0.995, 0.998]),
+            "agent_class": "boltzmann",
+            "expl_max": 3.0,
+            "expl_min": 0.30,
+            "boltz_uniform_floor": 0.05,
+            "expl_decay": 0.995,
             "n_steps_checkpoint": 800,
-            # Boltzmann uniform-mix floor: guarantees permanent exploration
-            # regardless of τ decay. 0 = disabled, 0.05 ≈ 5% uniform mass.
-            "boltz_uniform_floor": trial.suggest_categorical(
-                "boltz_uniform_floor", [0.02, 0.05, 0.1]
-            ),
 
             # ================================================================
-            # TUNED — Experience replay
+            # LOCKED — Experience replay
             # ================================================================
-            # Buffer capacity rounds up to nearest power of 2 internally.
-            # 1 iteration = 3,360 bars (140 days)
-            # 16,384  ≈  5 iterations (highly reactive, discards old regimes quickly)
-            # 32,768  ≈ 10 iterations (short memory, smooth locally)
-            # 65,536  ≈ 20 iterations (balanced, good for small capacity networks)
-            # 131,072 ≈ 39 iterations (long memory, highest before off-policy staleness harms learning)
             "exp_memory_size": 65536,
             "exp_mini_batch_size": 256,
             "exp_alpha": 0.6,
@@ -112,42 +124,22 @@ def objective(trial, iters=150):
             "exp_w_inc": 1e-5,
 
             # ================================================================
-            # LOCKED — Position sizing & cooldown
+            # LOCKED — Position sizing, cooldown, reward scales
             # ================================================================
             "invest_pct": 0.25,
             "eval_invest_pct": 0.25,
-            # Locked to 2: Tr0030-0038 (cd=0) definitively overtraded and
-            # diverged; cd=2 was stable across all prior trials.
-            "action_cooldown_bars": 2,
+            "action_cooldown_bars": 6,
+            "commission_weight": 0.25,
+            "drift_window_bars": 0,
+            "hold_cost_scale": 0.015,
+            "hold_threshold_hours": 24.0,
+            "exit_bonus_scale": 0.5,
 
             # ================================================================
-            # LOCKED — Reward shaping (pinned from 39-trial reward-calib sweep)
+            # SWEPT (Batch 8) — Regime features, edge_gain, model width
             # ================================================================
-            # hold_cost_scale: ≥0.02 strictly worse across all prior trials
-            # (Tr0012,0014,0016 death-spiraled faster). 0.005 is the safe default.
-            "hold_cost_scale": 0.005,
-            # exit_bonus_scale: locked at 1.0 (1 R_bar peak) — after lowering
-            # _TRADE_PNL_REF to 0.01 this restores tanh resolution in the
-            # 0.5-3% pnl range where most 1H BTC trades live.
-            "exit_bonus_scale": 1.0,
-            # exit_loss_ratio: mildly asymmetric (loss penalty = 70% of profit bonus).
-            "exit_loss_ratio": 0.7,
-            # duration_bonus_scale: showed no measurable effect in any prior trial.
-            "duration_bonus_scale": 0.0,
-
-            # ================================================================
-            # TUNED — Anti-flat lever (only reward knob still swept)
-            # ================================================================
-            # opp_cost_scale: per-bar flat penalty = scale × max(0, market_return).
-            # Previous sweep capped at 0.5, which was insufficient to counter
-            # the death-spiral asymmetry. Extended upper range to 2.0.
-            #   0.25 = prior sweep upper mid (baseline)
-            #   0.5  = prior sweep max
-            #   1.0  = E[Q(FLAT)] ≈ -0.035/bar, meaningful anti-flat pressure
-            #   2.0  = E[Q(FLAT)] ≈ -0.07/bar, strong anti-flat
-            "opp_cost_scale": trial.suggest_categorical(
-                "opp_cost_scale", [0.25, 0.5, 1.0, 2.0]
-            ),
+            "regime_features": trial.suggest_categorical("regime_features", [False, True]),
+            "edge_gain": trial.suggest_categorical("edge_gain", [0.25, 0.35]),
         },
         n_test=10,
         prune=_report_evals,
@@ -164,18 +156,32 @@ def objective(trial, iters=150):
         sh_ratio = float(aggregated["sharpe_final_mean"])
         num_trades = int(aggregated["num_trades_final_mean"])
         pnl = float(aggregated["profit_final_mean"])
+        chop_sharpe = float(aggregated["chop_sharpe"])
+        chop_trades = int(aggregated["chop_trades"])
+        bull_sharpe = float(aggregated["bull_sharpe"])
+        bull_trades = int(aggregated["bull_trades"])
     except (KeyError, TypeError, ValueError) as e:
         raise optuna.TrialPruned(f"Stats malformed or missing expected keys: {e}")
 
-    score = _penalized_sharpe(sh_ratio, num_trades)
+    score = _blended_score(chop_sharpe, chop_trades, bull_sharpe, bull_trades)
 
-    trial.set_user_attr("pnl", pnl)
-    trial.set_user_attr("sharpe", sh_ratio)
-    trial.set_user_attr("num_trades", num_trades)
-    trial.set_user_attr("sharpe_median", float(aggregated.get("sharpe_final_median", sh_ratio)))
-    trial.set_user_attr("sharpe_p25", float(aggregated.get("sharpe_final_p25", sh_ratio)))
-    trial.set_user_attr("sharpe_p75", float(aggregated.get("sharpe_final_p75", sh_ratio)))
-    trial.set_user_attr("stats", json.dumps(total_perf))
+    user_attrs = {
+        "pnl": pnl,
+        "sharpe": sh_ratio,
+        "num_trades": num_trades,
+        "sharpe_median": float(aggregated.get("sharpe_final_median", sh_ratio)),
+        "sharpe_p25": float(aggregated.get("sharpe_final_p25", sh_ratio)),
+        "sharpe_p75": float(aggregated.get("sharpe_final_p75", sh_ratio)),
+        "chop_sharpe": chop_sharpe,
+        "chop_trades": chop_trades,
+        "chop_profit": float(aggregated.get("chop_profit", 0.0)),
+        "bull_sharpe": bull_sharpe,
+        "bull_trades": bull_trades,
+        "bull_profit": float(aggregated.get("bull_profit", 0.0)),
+        "stats": json.dumps(total_perf),
+    }
+    for k, v in user_attrs.items():
+        trial.set_user_attr(k, v)
     return score
 
 
@@ -195,11 +201,8 @@ if __name__ == "__main__":
     path = args.path
     iters = args.iters
 
-    pruner = optuna.pruners.PercentilePruner(
-        percentile=33.0,         # prune bottom 1/3 of trials
-        n_startup_trials=15,      # let first 15 trials run fully (need baseline data)
-        n_warmup_steps=int(iters * 0.50),  # 50% of training budget
-        n_min_trials=10,          # need ≥10 completed trials at a step to compare
-    )
-    study = optuna.load_study(study_name=study_name, storage=path, pruner=pruner)
+    # Pruner is enforced as NopPruner at study-creation time in
+    # nb_study_monitor.ipynb; _report_evals intentionally never calls
+    # trial.should_prune().
+    study = optuna.load_study(study_name=study_name, storage=path)
     study.optimize(lambda t: objective(t, iters=iters), n_trials=num_trials, gc_after_trial=True)

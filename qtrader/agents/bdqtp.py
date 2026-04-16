@@ -117,14 +117,6 @@ class BoltzmannDQTPAgent(DQTPAgent):
 
         for sy in symbols:
             actions[sy] = self._shape_action(actions[sy], sy, state)
-
-        # -- Action-fraction tracking (mirrors parent DQTPAgent.act) --
-        for sy in symbols:
-            ap = actions[sy].get("action_private")
-            if ap == self.ACTION_FLAT:
-                self.action_flat_count += 1
-            elif ap == self.ACTION_LONG:
-                self.action_long_count += 1
-            self.action_total += 1
+            self._track_action(actions[sy])
 
         return actions

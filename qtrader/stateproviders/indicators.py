@@ -668,3 +668,67 @@ class TrendMaturitySymbolStateProvider(BaseSymbolStateProvider):
         data = data.fillna(0.0)
 
         return {self.state_key: data[feat_cols].to_dict(orient="list")}
+
+
+class RegimeFeaturesSymbolStateProvider(BaseSymbolStateProvider):
+    """Regime-discrimination features: variance ratios and sign-autocorrelations.
+
+    Outputs per bar:
+        vr_12  — Var(r_12) / (12 · Var(r_1)), trending > 1, mean-reverting < 1
+        vr_48  — same at 48-bar horizon
+        sacf_24 — autocorrelation of sign(log_return) at lag 24
+        sacf_72 — same at lag 72
+    """
+
+    def __init__(self, env: BaseMarketEnv, symbol: str, days_ago: int = 14,
+                 state_key: str = "regime_features", cache_truncate: int = 73,
+                 **kwargs):
+        super().__init__(env, symbol, **kwargs)
+        self.days_ago = days_ago
+        self.state_key = state_key
+        self.cache_truncate = cache_truncate
+
+    @staticmethod
+    def calculate_regime_features(df):
+        closes = df["close"].values
+        log_ret_arr = np.log(closes[1:] / (closes[:-1] + 1e-16))
+        ret = pd.Series(log_ret_arr)
+
+        result = df.iloc[1:].copy()
+
+        for k in (12, 48):
+            W = k * 3
+            var1 = ret.rolling(W).var()
+            multi_ret = ret.rolling(k).sum()
+            var_k = multi_ret.rolling(W - k + 1).var()
+            vr = var_k / (k * var1.replace(0, np.nan))
+            result[f"vr_{k}"] = vr.values
+
+        sign_ret = np.sign(log_ret_arr)
+        for lag in (24, 72):
+            prod = pd.Series(sign_ret[lag:] * sign_ret[:-lag])
+            sacf = prod.rolling(lag).mean()
+            col = np.full(len(log_ret_arr), np.nan)
+            col[lag:lag + len(sacf)] = sacf.values
+            result[f"sacf_{lag}"] = col
+
+        return result
+
+    def provide(self):
+        cdt = self.env.get_current_market_datetime()
+        data = self.env.get_ohlcv(
+            self.symbol, dt_from=cdt - timedelta(days=self.days_ago), dt_to=cdt
+        )
+        if len(data) < 150:
+            return {self.state_key: None}
+
+        data["datetime"] = data["datetime"].apply(lambda x: x.isoformat())
+        data = RegimeFeaturesSymbolStateProvider.calculate_regime_features(data)
+        data[["vr_12", "vr_48"]] = data[["vr_12", "vr_48"]].fillna(1.0)
+        data[["sacf_24", "sacf_72"]] = data[["sacf_24", "sacf_72"]].fillna(0.0)
+
+        if self.cache_truncate > 0:
+            data = data.tail(self.cache_truncate)
+
+        feat_cols = ["datetime", "vr_12", "vr_48", "sacf_24", "sacf_72"]
+        return {self.state_key: data[feat_cols].to_dict(orient="list")}
