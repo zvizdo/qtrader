@@ -1,7 +1,13 @@
+import os
 import sys
 sys.path.insert(0, '.')
 
 import streamlit as st
+
+if os.environ.get("QTRADER_ENABLE_DIAGNOSE", "").lower() != "true":
+    st.warning("Diagnostics disabled.")
+    st.stop()
+
 import utils
 from qtrader.rlflow.persistence import SQLitePersistenceProvider
 
