@@ -1,3 +1,4 @@
+import os
 import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
@@ -7,8 +8,11 @@ import numpy as np
 
 @st.cache_resource(show_spinner="Loading data...")
 def download_db():
+    bucket_name = os.environ.get("QTRADER_GCS_BUCKET", "").strip()
+    if not bucket_name:
+        raise ValueError("Environment variable QTRADER_GCS_BUCKET must be set.")
     gcs = storage.Client()
-    bucket = gcs.bucket('as-dev-anze-qtrader')
+    bucket = gcs.bucket(bucket_name)
     blob = bucket.blob('db.sqlite')
     blob.download_to_filename('db.sqlite')
 
